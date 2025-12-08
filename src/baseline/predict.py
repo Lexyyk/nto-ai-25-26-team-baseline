@@ -1,321 +1,271 @@
 """
-Inference script to generate predictions for the test set.
-
-Computes aggregate features on all train data and applies them to test set,
-then generates predictions using the trained model and ranks candidates for each user.
+Prediction script for test data using trained CatBoost model.
 """
 
+import json
 import numpy as np
-
-import lightgbm as lgb
 import pandas as pd
+from pathlib import Path
+from catboost import CatBoostClassifier
 
 from . import config, constants
-from .data_processing import expand_candidates, load_and_merge_data
-from .features import add_aggregate_features, handle_missing_values
+from .data_processing import load_and_merge_data
+from .features import (
+    load_tags_dictionary,
+    create_features_full,
+    handle_missing_values
+)
+
+
+def load_targets_and_candidates() -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Load target users and candidate books."""
+    targets_path = config.RAW_DATA_DIR / constants.TARGETS_FILENAME
+    candidates_path = config.RAW_DATA_DIR / constants.CANDIDATES_FILENAME
+
+    if not targets_path.exists():
+        raise FileNotFoundError(f"Targets file not found: {targets_path}")
+    if not candidates_path.exists():
+        raise FileNotFoundError(f"Candidates file not found: {candidates_path}")
+
+    targets_df = pd.read_csv(targets_path)
+    candidates_df = pd.read_csv(candidates_path)
+
+    print(f"Candidates columns: {candidates_df.columns.tolist()}")
+
+    return targets_df, candidates_df
+
+
+def expand_candidates(targets_df: pd.DataFrame, 
+                     candidates_df: pd.DataFrame) -> pd.DataFrame:
+    """Create all user-book pairs for prediction."""
+    # The column name in candidates.csv is 'book_id_list'
+    candidates_df['candidate_books'] = candidates_df['book_id_list'].apply(
+        lambda x: [int(b) for b in str(x).split(',') if b.strip()]
+    )
+
+    # Expand to individual pairs
+    pairs = []
+    for _, row in candidates_df.iterrows():
+        user_id = row[constants.COL_USER_ID]
+        for book_id in row['candidate_books']:
+            pairs.append({
+                constants.COL_USER_ID: user_id,
+                constants.COL_BOOK_ID: book_id
+            })
+
+    return pd.DataFrame(pairs)
 
 
 def predict() -> None:
-    """Generates and saves ranked predictions for the test set.
+    """Generate predictions for test data."""
+    print("=" * 70)
+    print("УЛУЧШЕННЫЙ PREDICTION PIPELINE (CatBoost + BERT + SVD)")
+    print("=" * 70)
 
-    This script:
-    1. Loads targets.csv and candidates.csv
-    2. Expands candidates into (user_id, book_id) pairs
-    3. Computes aggregate features on all train data
-    4. Generates probabilities for 3 classes using the trained multiclass model
-       (class 0=cold, 1=planned, 2=read)
-    5. Calculates ranking score: p1*1 + p2*2 (weighted sum based on relevance)
-    6. Ranks candidates for each user and selects top-K (K = min(20, num_candidates))
-    7. Saves submission.csv in format: user_id,book_id_list
-
-    Note: Data must be prepared first using prepare_data.py, and model must be trained
-    using train.py
-    """
     # Load targets and candidates
-    print("Loading targets and candidates...")
-    targets_df = pd.read_csv(
-        config.RAW_DATA_DIR / constants.TARGETS_FILENAME,
-        dtype={constants.COL_USER_ID: "int32"},
-    )
-    candidates_df = pd.read_csv(
-        config.RAW_DATA_DIR / constants.CANDIDATES_FILENAME,
-        dtype={constants.COL_USER_ID: "int32"},
-    )
-
+    print("\nLoading targets and candidates...")
+    targets_df, candidates_df = load_targets_and_candidates()
     print(f"Targets: {len(targets_df):,} users")
     print(f"Candidates: {len(candidates_df):,} users")
 
-    # Expand candidates into pairs
+    # Expand candidates to user-book pairs
     print("\nExpanding candidates...")
-    candidates_pairs_df = expand_candidates(candidates_df)
+    test_pairs = expand_candidates(targets_df, candidates_df)
+    print(f"Total candidate pairs: {len(test_pairs):,}")
 
-    # Load prepared data for base features
+    # Load processed training data for reference
     processed_path = config.PROCESSED_DATA_DIR / constants.PROCESSED_DATA_FILENAME
     if not processed_path.exists():
         raise FileNotFoundError(
             f"Processed data not found at {processed_path}. "
-            "Please run 'poetry run python -m src.baseline.prepare_data' first."
+            "Run 'poetry run python -m src.baseline.prepare_data' first."
         )
 
-    print(f"Loading prepared data from {processed_path}...")
+    print(f"\nLoading processed data from {processed_path}...")
     featured_df = pd.read_parquet(processed_path, engine="pyarrow")
+    train_data = featured_df[featured_df[constants.COL_SOURCE] == constants.VAL_SOURCE_TRAIN].copy()
+    print(f"Training data: {len(train_data):,} rows")
 
-    # Get train data for computing aggregates
-    train_df = featured_df[featured_df[constants.COL_SOURCE] == constants.VAL_SOURCE_TRAIN].copy()
-
-    # Load metadata for candidates
-    print("Loading metadata...")
+    # Load additional data
+    print("\nLoading metadata...")
     _, _, _, book_genres_df, descriptions_df = load_and_merge_data()
-    # We need users and books data separately
-    user_data_df = pd.read_csv(config.RAW_DATA_DIR / constants.USER_DATA_FILENAME)
-    book_data_df = pd.read_csv(config.RAW_DATA_DIR / constants.BOOK_DATA_FILENAME)
 
-    # Merge metadata with candidates
-    print("Merging metadata with candidates...")
-    candidates_with_meta = candidates_pairs_df.merge(user_data_df, on=constants.COL_USER_ID, how="left")
-    book_data_df = book_data_df.drop_duplicates(subset=[constants.COL_BOOK_ID])
-    candidates_with_meta = candidates_with_meta.merge(book_data_df, on=constants.COL_BOOK_ID, how="left")
+    # Merge metadata with test pairs
+    print("\nMerging metadata with candidates...")
+    test_df = test_pairs.copy()
 
-    # Add base features from prepared data (genres, text features)
-    # We'll match by book_id to get TF-IDF and BERT features
-    book_features = featured_df[[constants.COL_BOOK_ID]].drop_duplicates()
-    # Get all feature columns except metadata and source columns
-    feature_cols = [
-        col
-        for col in featured_df.columns
-        if col
-        not in [
-            constants.COL_USER_ID,
-            constants.COL_BOOK_ID,
-            constants.COL_SOURCE,
-            constants.COL_TIMESTAMP,
-            constants.COL_HAS_READ,
-            constants.COL_TARGET,
-            constants.COL_PREDICTION,
-            constants.COL_GENDER,
-            constants.COL_AGE,
-            constants.COL_AUTHOR_ID,
-            constants.COL_PUBLICATION_YEAR,
-            constants.COL_LANGUAGE,
-            constants.COL_PUBLISHER,
-            constants.COL_AVG_RATING,
-        ]
-        and not col.startswith("tfidf_")
-        and not col.startswith("bert_")
-    ]
+    # Add dummy columns for compatibility
+    test_df[constants.COL_SOURCE] = constants.VAL_SOURCE_TEST
+    test_df[constants.COL_TIMESTAMP] = pd.Timestamp.now()
+    test_df[constants.COL_HAS_READ] = 0
+    test_df[constants.COL_RATING] = 0
 
-    # Add genre count and text features
-    # Get a representative row for each book (just take first occurrence)
-    book_features_df = featured_df[[constants.COL_BOOK_ID] + feature_cols].drop_duplicates(
-        subset=[constants.COL_BOOK_ID]
+    # Load book tags
+    print("\nLoading book tags...")
+    book_tags_df = None
+    tags_dict = load_tags_dictionary()
+    if tags_dict:
+        tags_cache_path = config.PROCESSED_DATA_DIR / constants.BOOK_TAGS_CACHE_FILENAME
+        if tags_cache_path.exists():
+            book_tags_df = pd.read_parquet(tags_cache_path)
+            print(f"Loaded cached book tags: {len(book_tags_df):,} books")
+        else:
+            print("Warning: Book tags cache not found. Run prepare_data first.")
+
+    # Load SVD embeddings
+    print("\nLoading SVD embeddings...")
+    user_svd_embeddings = None
+    book_svd_embeddings = None
+    if getattr(config, 'USE_SVD_FEATURES', True):
+        svd_path = config.PROCESSED_DATA_DIR / constants.SVD_EMBEDDINGS_FILENAME
+        if svd_path.exists():
+            import joblib
+            svd_data = joblib.load(svd_path)
+            user_svd_embeddings = svd_data['user_embeddings']
+            book_svd_embeddings = svd_data['book_embeddings']
+            print(f"Loading cached SVD embeddings from {svd_path}")
+        else:
+            print("Warning: SVD embeddings not found. Run train first.")
+
+    # Create features
+    print("\nCreating features for candidates...")
+    test_df = create_features_full(
+        test_df, train_data, book_genres_df, descriptions_df,
+        book_tags_df, user_svd_embeddings, book_svd_embeddings, bert_embeddings=None
     )
-
-    # Merge book features - drop duplicate columns before merge
-    # Remove columns that will be merged from candidates_with_meta if they exist
-    cols_to_drop = [col for col in feature_cols if col in candidates_with_meta.columns]
-    if cols_to_drop:
-        candidates_with_meta = candidates_with_meta.drop(columns=cols_to_drop)
-
-    candidates_with_meta = candidates_with_meta.merge(
-        book_features_df, on=constants.COL_BOOK_ID, how="left"
-    )
-
-    # Get TF-IDF and BERT features from prepared data
-    tfidf_cols = [col for col in featured_df.columns if col.startswith("tfidf_")]
-    bert_cols = [col for col in featured_df.columns if col.startswith("bert_")]
-    text_feature_cols = tfidf_cols + bert_cols
-
-    if text_feature_cols:
-        book_text_features = featured_df[[constants.COL_BOOK_ID] + text_feature_cols].drop_duplicates(
-            subset=[constants.COL_BOOK_ID]
-        )
-        candidates_with_meta = candidates_with_meta.merge(
-            book_text_features, on=constants.COL_BOOK_ID, how="left"
-        )
-
-    # Compute aggregate features on ALL train data
-    print("\nComputing aggregate features on all train data...")
-    candidates_with_agg = add_aggregate_features(candidates_with_meta.copy(), train_df)
 
     # Handle missing values
-    print("Handling missing values...")
-    candidates_final = handle_missing_values(candidates_with_agg, train_df)
+    print("\nHandling missing values...")
+    test_df = handle_missing_values(test_df, train_data)
 
-    # Load feature list saved during training
-    import json
+    # Load feature list from training
     features_path = config.MODEL_DIR / "features_list.json"
-    if features_path.exists():
-        print("Loading feature list from training...")
-        with open(features_path, "r") as f:
-            features = json.load(f)
-        print(f"Loaded {len(features)} features from training")
-    else:
-        # Fallback: use same logic as training
-        print("Warning: Feature list not found, using fallback logic")
-        exclude_cols = [
-            constants.COL_SOURCE,
-            config.TARGET,
-            constants.COL_PREDICTION,
-            constants.COL_TIMESTAMP,
-        ]
-        train_features = [col for col in train_df.columns if col not in exclude_cols]
-        train_non_feature_object_cols = train_df[train_features].select_dtypes(include=["object"]).columns.tolist()
-        features = [f for f in train_features if f not in train_non_feature_object_cols]
+    if not features_path.exists():
+        raise FileNotFoundError(
+            f"Feature list not found: {features_path}. "
+            "Run train first to generate features_list.json"
+        )
 
-    # Remove any columns that shouldn't be features (like title, author_name, etc.)
-    exclude_cols = [
-        constants.COL_SOURCE,
-        config.TARGET,
-        constants.COL_PREDICTION,
-        constants.COL_TIMESTAMP,
-        constants.COL_USER_ID,
-        constants.COL_BOOK_ID,
-    ]
-    candidates_final = candidates_final.drop(
-        columns=[col for col in candidates_final.columns if col not in features and col not in exclude_cols + [constants.COL_USER_ID, constants.COL_BOOK_ID]],
-        errors="ignore"
-    )
+    with open(features_path, "r") as f:
+        train_features = json.load(f)
+    print(f"\nLoaded {len(train_features)} features from training")
 
-    # Add missing features with default values
-    missing_features = [f for f in features if f not in candidates_final.columns]
+    # Select only features that exist in test data
+    available_features = [f for f in train_features if f in test_df.columns]
+    missing_features = set(train_features) - set(available_features)
+
     if missing_features:
-        print(f"Warning: Missing {len(missing_features)} features in candidates, adding defaults")
+        print(f"Warning: {len(missing_features)} features missing in test data")
+        # Add missing features with default values
         for feat in missing_features:
-            if feat in train_df.columns:
-                if train_df[feat].dtype.name == "category":
-                    default_val = train_df[feat].cat.categories[0] if len(train_df[feat].cat.categories) > 0 else 0
-                    candidates_final[feat] = pd.Categorical([default_val] * len(candidates_final), categories=train_df[feat].cat.categories, ordered=False)
-                else:
-                    candidates_final[feat] = train_df[feat].iloc[0] if len(train_df) > 0 else 0
-            else:
-                candidates_final[feat] = 0
+            test_df[feat] = 0
 
-    # Ensure all features exist in candidates_final (add missing ones)
-    # features list is from training, so we need all of them
-    for feat in features:
-        if feat not in candidates_final.columns:
-            # Add with default value
-            if feat in train_df.columns:
-                if train_df[feat].dtype.name == "category":
-                    default_val = train_df[feat].cat.categories[0] if len(train_df[feat].cat.categories) > 0 else 0
-                    candidates_final[feat] = pd.Categorical([default_val] * len(candidates_final), categories=train_df[feat].cat.categories, ordered=False)
-                else:
-                    candidates_final[feat] = train_df[feat].iloc[0] if len(train_df) > 0 else 0
-            else:
-                candidates_final[feat] = 0
+    # Ensure all training features are present
+    test_features = [f for f in train_features if f in test_df.columns or f in missing_features]
+    X_test = test_df[test_features]
 
-    # Final check: ensure we have all features in the exact order
-    features = [f for f in features if f in candidates_final.columns]
+    print(f"\nPrediction features: {len(test_features)}")
 
-    # Convert categorical columns to pandas 'category' dtype for LightGBM (same as in train.py)
-    # Use categories from featured_df (processed data) to ensure they match training data
-    # This is critical: LightGBM requires exact match of categorical features
-    # Only process columns that were actually categorical in training data
-    for col in features:
-        if col in featured_df.columns and featured_df[col].dtype.name == "category":
-            # Get categories from processed training data
-            train_categories = list(featured_df[col].cat.categories)
-
-            # Convert to string first to handle any type mismatches
-            candidates_final[col] = candidates_final[col].astype(str)
-
-            # Replace any values not in train categories with first train category
-            valid_mask = candidates_final[col].isin([str(cat) for cat in train_categories])
-            if not valid_mask.all():
-                invalid_count = (~valid_mask).sum()
-                print(f"Warning: {invalid_count} values in {col} not in training categories, replacing with first category")
-                candidates_final.loc[~valid_mask, col] = str(train_categories[0]) if len(train_categories) > 0 else "0"
-
-            # Convert categories back to original type and create categorical
-            # Convert train_categories to same type as in training
-            train_cat_values = [str(cat) for cat in train_categories]
-            candidates_final[col] = pd.Categorical(candidates_final[col], categories=train_cat_values, ordered=False)
-
-            # Convert categorical codes back to original type if needed
-            # This ensures the internal representation matches training
-            if len(train_categories) > 0:
-                # Re-map to original category values
-                candidates_final[col] = candidates_final[col].astype(str).map(
-                    {str(cat): cat for cat in train_categories}
-                ).fillna(train_categories[0])
-                candidates_final[col] = pd.Categorical(candidates_final[col], categories=train_categories, ordered=False)
-
-    X_test = candidates_final[features]
-    print(f"Prediction features: {len(features)}")
-
-    # Load trained model
+    # Load model
     model_path = config.MODEL_DIR / config.MODEL_FILENAME
     if not model_path.exists():
         raise FileNotFoundError(
-            f"Model not found at {model_path}. " "Please run 'poetry run python -m src.baseline.train' first."
+            f"Model not found: {model_path}. "
+            "Run train first to generate the model."
         )
 
     print(f"\nLoading model from {model_path}...")
-    # Load Booster directly
-    model = lgb.Booster(model_file=str(model_path))
+    model = CatBoostClassifier()
+    model.load_model(str(model_path))
 
-    # Generate probabilities for multiclass (3 classes)
-    # For multiclass, Booster.predict() returns probabilities for all classes
-    # Shape: (n_samples, 3) with [p0, p1, p2] for each sample
-    # p0 = probability of class 0 (cold candidates)
-    # p1 = probability of class 1 (planned books)
-    # p2 = probability of class 2 (read books)
-    print("Generating predictions...")
-    test_proba_all = model.predict(X_test)  # Returns probabilities for all classes
-    # Convert to numpy array if needed and ensure it's 2D array: (n_samples, 3)
-    test_proba_all = np.array(test_proba_all)
-    if test_proba_all.ndim == 1:
-        # If it's 1D, reshape to (n_samples, 3)
-        test_proba_all = test_proba_all.reshape(-1, 3)
+    # Generate predictions
+    print("\nGenerating predictions...")
+    test_proba = model.predict_proba(X_test)
 
-    # Calculate ranking score: weighted sum of probabilities
-    # ranking_score = p0*0 + p1*1 + p2*2 = p1 + 2*p2
-    # Higher score = higher relevance (read books > planned books > cold candidates)
-    test_proba = test_proba_all[:, 1] * 1.0 + test_proba_all[:, 2] * 2.0
+    # For binary classification (2 classes: 0 and 1)
+    # Use probability of class 1 as ranking score
+    if test_proba.shape[1] == 2:
+        # Binary classification: use probability of positive class
+        ranking_scores = test_proba[:, 1]
+    else:
+        # Multi-class: should not happen, but handle it
+        print(f"Warning: Unexpected number of classes: {test_proba.shape[1]}")
+        ranking_scores = test_proba[:, 1]
 
-    # Add predictions to candidates dataframe
-    candidates_final["prediction"] = test_proba
+    test_df[constants.COL_PREDICTION] = ranking_scores
 
-    # Rank candidates for each user and select top-K
-    print("\nRanking candidates for each user...")
-    submission_rows = []
+    # Rank books for each user
+    print("\nRanking books for each user...")
+    results = []
 
-    for user_id in targets_df[constants.COL_USER_ID]:
-        user_candidates = candidates_final[candidates_final[constants.COL_USER_ID] == user_id].copy()
+    for user_id in test_df[constants.COL_USER_ID].unique():
+        user_preds = test_df[test_df[constants.COL_USER_ID] == user_id].copy()
 
-        if len(user_candidates) == 0:
-            # No candidates for this user - empty list
-            book_id_list = ""
-        else:
-            # Sort by prediction probability (descending)
-            user_candidates = user_candidates.sort_values("prediction", ascending=False)
+        # Sort by prediction score (descending)
+        user_preds = user_preds.sort_values(
+            constants.COL_PREDICTION, 
+            ascending=False
+        )
 
-            # Select top-K, where K = min(20, num_candidates)
-            k = min(constants.MAX_RANKING_LENGTH, len(user_candidates))
-            top_books = user_candidates.head(k)
+        # Take top 20 books
+        top_books = user_preds.head(20)[constants.COL_BOOK_ID].tolist()
 
-            # Create comma-separated string of book_ids
-            book_id_list = ",".join([str(int(book_id)) for book_id in top_books[constants.COL_BOOK_ID]])
+        # Format as comma-separated string
+        books_str = ','.join(map(str, top_books))
 
-        submission_rows.append({constants.COL_USER_ID: user_id, constants.COL_BOOK_ID_LIST: book_id_list})
+        # IMPORTANT: Use COL_BOOK_ID_LIST for submission format
+        results.append({
+            constants.COL_USER_ID: user_id,
+            constants.COL_BOOK_ID_LIST: books_str
+        })
 
     # Create submission DataFrame
-    submission_df = pd.DataFrame(submission_rows)
+    submission_df = pd.DataFrame(results)
 
-    # Ensure submission directory exists
-    config.SUBMISSION_DIR.mkdir(parents=True, exist_ok=True)
-    submission_path = config.SUBMISSION_DIR / constants.SUBMISSION_FILENAME
+    # Ensure all target users are in submission
+    all_target_users = set(targets_df[constants.COL_USER_ID])
+    submitted_users = set(submission_df[constants.COL_USER_ID])
+    missing_users = all_target_users - submitted_users
+
+    if missing_users:
+        print(f"Warning: {len(missing_users)} users have no predictions")
+        # Add empty predictions for missing users
+        for user_id in missing_users:
+            submission_df = pd.concat([
+                submission_df,
+                pd.DataFrame([{
+                    constants.COL_USER_ID: user_id,
+                    constants.COL_BOOK_ID_LIST: ''
+                }])
+            ], ignore_index=True)
+
+    # Sort by user_id
+    submission_df = submission_df.sort_values(constants.COL_USER_ID).reset_index(drop=True)
 
     # Save submission
+    config.SUBMISSION_DIR.mkdir(parents=True, exist_ok=True)
+    submission_path = config.SUBMISSION_DIR / constants.SUBMISSION_FILENAME
     submission_df.to_csv(submission_path, index=False)
-    print(f"\nSubmission file created at: {submission_path}")
-    print(f"Submission shape: {submission_df.shape}")
 
-    # Print statistics
-    non_empty = submission_df[submission_df[constants.COL_BOOK_ID_LIST] != ""].shape[0]
-    print(f"Users with recommendations: {non_empty}/{len(submission_df)}")
+    print(f"\n✅ Submission saved to {submission_path}")
+    print(f"✅ Total users: {len(submission_df):,}")
+    print(f"✅ Users with recommendations: {(submission_df[constants.COL_BOOK_ID_LIST] != '').sum():,}")
+
+    # Show sample predictions
+    print("\n" + "=" * 70)
+    print("SAMPLE PREDICTIONS")
+    print("=" * 70)
+    for i, row in submission_df.head(5).iterrows():
+        books = row[constants.COL_BOOK_ID_LIST]
+        num_books = len(books.split(',')) if books else 0
+        print(f"User {row[constants.COL_USER_ID]}: {num_books} books")
+        if books:
+            print(f"  Books: {books[:100]}..." if len(books) > 100 else f"  Books: {books}")
+
+    print("\n" + "=" * 70)
+    print("PREDICTION COMPLETED!")
+    print("=" * 70)
 
 
 if __name__ == "__main__":
     predict()
-

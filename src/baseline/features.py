@@ -1,431 +1,544 @@
 """
-Feature engineering script.
+Feature engineering module with BERT, SVD, and improved tag features.
 """
 
-import time
-
+import re
 import joblib
 import numpy as np
 import pandas as pd
-import torch
-from sklearn.feature_extraction.text import TfidfVectorizer
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 from tqdm import tqdm
-from transformers import AutoModel, AutoTokenizer
+
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.decomposition import TruncatedSVD
+from sklearn.preprocessing import normalize
+
+import torch
+from transformers import AutoTokenizer, AutoModel
 
 from . import config, constants
 
 
-def add_interaction_feature(df: pd.DataFrame, train_df: pd.DataFrame) -> pd.DataFrame:
-    """Adds binary interaction feature indicating if (user_id, book_id) pair exists in train data.
+def load_tags_dictionary() -> Dict[str, List[str]]:
+    """Load tags dictionary from CSV with 3 columns: тег, количество слов, слова."""
+    tags_path = config.RAW_DATA_DIR / constants.TAGS_DICTIONARY_FILENAME
 
-    This feature helps distinguish "cold" candidates (relevance=0) from books
-    that user has interacted with in train.csv (relevance=1 or 2).
+    if not tags_path.exists():
+        print(f"Warning: Tags dictionary not found at {tags_path}")
+        return {}
 
-    Args:
-        df (pd.DataFrame): The main DataFrame to add features to.
-        train_df (pd.DataFrame): The training data containing all user-book interactions.
+    try:
+        tags_df = pd.read_csv(tags_path, encoding='utf-8')
 
-    Returns:
-        pd.DataFrame: The DataFrame with new interaction feature.
-    """
-    print("Adding interaction feature...")
+        # Check columns
+        if constants.COL_TAG not in tags_df.columns or constants.COL_WORDS not in tags_df.columns:
+            print(f"Error: Expected columns '{constants.COL_TAG}' and '{constants.COL_WORDS}'")
+            print(f"Found columns: {tags_df.columns.tolist()}")
+            return {}
 
-    # Create set of (user_id, book_id) pairs from train data
-    interaction_pairs = set(
-        zip(train_df[constants.COL_USER_ID], train_df[constants.COL_BOOK_ID], strict=False)
-    )
+        tags_dict = {}
+        for _, row in tags_df.iterrows():
+            tag = row[constants.COL_TAG]
+            words_str = row[constants.COL_WORDS]
 
-    # Create feature: 1 if pair exists in train, 0 otherwise
-    df[constants.F_USER_BOOK_INTERACTION] = df.apply(
-        lambda row: 1
-        if (row[constants.COL_USER_ID], row[constants.COL_BOOK_ID]) in interaction_pairs
-        else 0,
-        axis=1,
-    ).astype("int8")
+            if pd.isna(words_str):
+                continue
 
-    interaction_count = df[constants.F_USER_BOOK_INTERACTION].sum()
-    print(f"  - Interactions found: {interaction_count:,} / {len(df):,} ({100 * interaction_count / len(df):.1f}%)")
+            # Parse words (могут быть через запятую)
+            words = [w.strip().lower() for w in str(words_str).split(',')]
+            words = [w for w in words if w]  # Remove empty
+
+            if words:
+                tags_dict[tag] = words
+
+        print(f"Loaded {len(tags_dict)} tags from dictionary")
+        return tags_dict
+
+    except Exception as e:
+        print(f"Error loading tags dictionary: {e}")
+        return {}
+
+
+def detect_book_tags(description: str, tags_dict: Dict[str, List[str]], 
+                     min_matches: int = 2) -> List[str]:
+    """Detect tags for a book based on keywords in description."""
+    if pd.isna(description) or not isinstance(description, str):
+        return []
+
+    description_lower = description.lower()
+    detected_tags = []
+
+    for tag, keywords in tags_dict.items():
+        matches = sum(1 for keyword in keywords if keyword in description_lower)
+        if matches >= min_matches:
+            detected_tags.append(tag)
+
+    return detected_tags
+
+
+def compute_book_tags(descriptions_df: pd.DataFrame, 
+                      tags_dict: Dict[str, List[str]]) -> pd.DataFrame:
+    """Compute tags for all books with progress bar."""
+    print(f"Computing tags for {len(descriptions_df)} books...")
+
+    # Get min_matches with fallback
+    min_matches = getattr(constants, 'MIN_TAG_KEYWORD_MATCHES', 2)
+
+    tags_list = []
+    for _, row in tqdm(descriptions_df.iterrows(), 
+                       total=len(descriptions_df), 
+                       desc="Detecting tags",
+                       mininterval=1.0):
+        desc = row.get(constants.COL_DESCRIPTION, '')
+        tags = detect_book_tags(desc, tags_dict, min_matches=min_matches)
+        tags_list.append(tags)
+
+    result_df = pd.DataFrame({
+        constants.COL_BOOK_ID: descriptions_df[constants.COL_BOOK_ID],
+        'tags': tags_list,
+        'tag_count': [len(tags) for tags in tags_list]
+    })
+
+    print(f"Average tags per book: {result_df['tag_count'].mean():.2f}")
+    return result_df
+
+
+def create_tag_features_for_books(df: pd.DataFrame, 
+                                  book_tags_df: pd.DataFrame) -> pd.DataFrame:
+    """Add binary tag features for books."""
+    df = df.copy()
+
+    # Merge tags ONLY if not already present
+    if 'tags' not in df.columns and 'tag_count' not in df.columns:
+        df = df.merge(
+            book_tags_df[[constants.COL_BOOK_ID, 'tags', 'tag_count']], 
+            on=constants.COL_BOOK_ID, 
+            how='left'
+        )
+
+    # Ensure tags column exists and has proper type
+    if 'tags' not in df.columns:
+        df['tags'] = [[] for _ in range(len(df))]
+    else:
+        df['tags'] = df['tags'].fillna('').apply(lambda x: x if isinstance(x, list) else [])
+
+    # Ensure tag_count exists
+    if 'tag_count' not in df.columns:
+        df['tag_count'] = df['tags'].apply(len)
+    else:
+        df['tag_count'] = df['tag_count'].fillna(0)
+
+    # Get number of top tags to use
+    num_top_tags = getattr(config, 'NUM_TOP_TAGS_FEATURES', 50)
+
+    # Binary features for top tags
+    if hasattr(constants, 'TOP_TAGS_FOR_FEATURES'):
+        available_tags = constants.TOP_TAGS_FOR_FEATURES[:num_top_tags]
+        for tag in available_tags:
+            feature_name = f"tag_{tag.replace(' ', '_').replace('-', '_')}"
+            df[feature_name] = df['tags'].apply(lambda x: 1 if tag in x else 0)
+
+        print(f"  Created {len(available_tags)} tag binary features")
+
     return df
 
 
-def add_aggregate_features(df: pd.DataFrame, train_df: pd.DataFrame) -> pd.DataFrame:
-    """Calculates and adds user, book, and author aggregate features.
+def create_bert_embeddings(descriptions_df: pd.DataFrame, 
+                          force_recompute: bool = False) -> pd.DataFrame:
+    """Create BERT embeddings for book descriptions."""
+    embeddings_path = config.PROCESSED_DATA_DIR / constants.BERT_EMBEDDINGS_FILENAME
 
-    Uses the training data to compute mean has_read and interaction counts
-    to prevent data leakage from the test set.
-
-    Args:
-        df (pd.DataFrame): The main DataFrame to add features to.
-        train_df (pd.DataFrame): The training portion of the data for calculations.
-
-    Returns:
-        pd.DataFrame: The DataFrame with new aggregate features.
-    """
-    print("Adding aggregate features...")
-
-    # User-based aggregates
-    user_agg = train_df.groupby(constants.COL_USER_ID)[config.TARGET].agg(["mean", "count"]).reset_index()
-    user_agg.columns = [
-        constants.COL_USER_ID,
-        constants.F_USER_MEAN_RATING,
-        constants.F_USER_RATINGS_COUNT,
-    ]
-
-    # Book-based aggregates
-    book_agg = train_df.groupby(constants.COL_BOOK_ID)[config.TARGET].agg(["mean", "count"]).reset_index()
-    book_agg.columns = [
-        constants.COL_BOOK_ID,
-        constants.F_BOOK_MEAN_RATING,
-        constants.F_BOOK_RATINGS_COUNT,
-    ]
-
-    # Author-based aggregates
-    author_agg = train_df.groupby(constants.COL_AUTHOR_ID)[config.TARGET].agg(["mean"]).reset_index()
-    author_agg.columns = [constants.COL_AUTHOR_ID, constants.F_AUTHOR_MEAN_RATING]
-
-    # Merge aggregates into the main dataframe
-    df = df.merge(user_agg, on=constants.COL_USER_ID, how="left")
-    df = df.merge(book_agg, on=constants.COL_BOOK_ID, how="left")
-    return df.merge(author_agg, on=constants.COL_AUTHOR_ID, how="left")
-
-
-def add_genre_features(df: pd.DataFrame, book_genres_df: pd.DataFrame) -> pd.DataFrame:
-    """Calculates and adds the count of genres for each book.
-
-    Args:
-        df (pd.DataFrame): The main DataFrame to add features to.
-        book_genres_df (pd.DataFrame): DataFrame mapping books to genres.
-
-    Returns:
-        pd.DataFrame: The DataFrame with the new 'book_genres_count' column.
-    """
-    print("Adding genre features...")
-    genre_counts = book_genres_df.groupby(constants.COL_BOOK_ID)[constants.COL_GENRE_ID].count().reset_index()
-    genre_counts.columns = [
-        constants.COL_BOOK_ID,
-        constants.F_BOOK_GENRES_COUNT,
-    ]
-    return df.merge(genre_counts, on=constants.COL_BOOK_ID, how="left")
-
-
-def add_text_features(df: pd.DataFrame, train_df: pd.DataFrame, descriptions_df: pd.DataFrame) -> pd.DataFrame:
-    """Adds TF-IDF features from book descriptions.
-
-    Trains a TF-IDF vectorizer only on training data descriptions to avoid
-    data leakage. Applies the vectorizer to all books and merges the features.
-
-    Args:
-        df (pd.DataFrame): The main DataFrame to add features to.
-        train_df (pd.DataFrame): The training portion for fitting the vectorizer.
-        descriptions_df (pd.DataFrame): DataFrame with book descriptions.
-
-    Returns:
-        pd.DataFrame: The DataFrame with TF-IDF features added.
-    """
-    print("Adding text features (TF-IDF)...")
-
-    # Ensure model directory exists
-    config.MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    vectorizer_path = config.MODEL_DIR / constants.TFIDF_VECTORIZER_FILENAME
-
-    # Get unique books from train set
-    train_books = train_df[constants.COL_BOOK_ID].unique()
-
-    # Extract descriptions for training books only
-    train_descriptions = descriptions_df[descriptions_df[constants.COL_BOOK_ID].isin(train_books)].copy()
-    train_descriptions[constants.COL_DESCRIPTION] = train_descriptions[constants.COL_DESCRIPTION].fillna("")
-
-    # Check if vectorizer already exists (for prediction)
-    if vectorizer_path.exists():
-        print(f"Loading existing vectorizer from {vectorizer_path}")
-        vectorizer = joblib.load(vectorizer_path)
-    else:
-        # Fit vectorizer on training descriptions only
-        print("Fitting TF-IDF vectorizer on training descriptions...")
-        vectorizer = TfidfVectorizer(
-            max_features=config.TFIDF_MAX_FEATURES,
-            min_df=config.TFIDF_MIN_DF,
-            max_df=config.TFIDF_MAX_DF,
-            ngram_range=config.TFIDF_NGRAM_RANGE,
-        )
-        vectorizer.fit(train_descriptions[constants.COL_DESCRIPTION])
-        # Save vectorizer for use in prediction
-        joblib.dump(vectorizer, vectorizer_path)
-        print(f"Vectorizer saved to {vectorizer_path}")
-
-    # Transform all book descriptions
-    all_descriptions = descriptions_df[[constants.COL_BOOK_ID, constants.COL_DESCRIPTION]].copy()
-    all_descriptions[constants.COL_DESCRIPTION] = all_descriptions[constants.COL_DESCRIPTION].fillna("")
-
-    # Get descriptions in the same order as df[book_id]
-    # Create a mapping book_id -> description
-    description_map = dict(
-        zip(all_descriptions[constants.COL_BOOK_ID], all_descriptions[constants.COL_DESCRIPTION], strict=False)
-    )
-
-    # Get descriptions for books in df (in the same order)
-    df_descriptions = df[constants.COL_BOOK_ID].map(description_map).fillna("")
-
-    # Transform to TF-IDF features
-    tfidf_matrix = vectorizer.transform(df_descriptions)
-
-    # Convert sparse matrix to DataFrame
-    tfidf_feature_names = [f"tfidf_{i}" for i in range(tfidf_matrix.shape[1])]
-    tfidf_df = pd.DataFrame(
-        tfidf_matrix.toarray(),
-        columns=tfidf_feature_names,
-        index=df.index,
-    )
-
-    # Concatenate TF-IDF features with main DataFrame
-    df_with_tfidf = pd.concat([df.reset_index(drop=True), tfidf_df.reset_index(drop=True)], axis=1)
-
-    print(f"Added {len(tfidf_feature_names)} TF-IDF features.")
-    return df_with_tfidf
-
-
-def add_bert_features(df: pd.DataFrame, _train_df: pd.DataFrame, descriptions_df: pd.DataFrame) -> pd.DataFrame:
-    """Adds BERT embeddings from book descriptions.
-
-    Extracts 768-dimensional embeddings using a pre-trained Russian BERT model.
-    Embeddings are cached on disk to avoid recomputation on subsequent runs.
-
-    Args:
-        df (pd.DataFrame): The main DataFrame to add features to.
-        _train_df (pd.DataFrame): The training portion (for consistency, not used for BERT).
-        descriptions_df (pd.DataFrame): DataFrame with book descriptions.
-
-    Returns:
-        pd.DataFrame: The DataFrame with BERT embeddings added.
-    """
-    print("Adding text features (BERT embeddings)...")
-
-    # Ensure model directory exists
-    config.MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    embeddings_path = config.MODEL_DIR / constants.BERT_EMBEDDINGS_FILENAME
-
-    # Check if embeddings are already cached
-    if embeddings_path.exists():
+    # Load cached if exists
+    if embeddings_path.exists() and not force_recompute:
         print(f"Loading cached BERT embeddings from {embeddings_path}")
         embeddings_dict = joblib.load(embeddings_path)
-    else:
-        print("Computing BERT embeddings (this may take a while)...")
-        print(f"Using device: {config.BERT_DEVICE}")
 
-        # Limit GPU memory usage to prevent OOM errors
-        if config.BERT_DEVICE == "cuda" and torch is not None:
-            torch.cuda.set_per_process_memory_fraction(config.BERT_GPU_MEMORY_FRACTION)
-            print(f"GPU memory limited to {config.BERT_GPU_MEMORY_FRACTION * 100:.0f}% of available memory")
+        # Convert to DataFrame
+        book_ids = []
+        embeddings = []
+        for book_id, emb in embeddings_dict.items():
+            book_ids.append(book_id)
+            embeddings.append(emb)
 
-        # Load tokenizer and model
-        tokenizer = AutoTokenizer.from_pretrained(config.BERT_MODEL_NAME)
-        model = AutoModel.from_pretrained(config.BERT_MODEL_NAME)
-        model.to(config.BERT_DEVICE)
-        model.eval()
+        embeddings_array = np.array(embeddings)
+        result_df = pd.DataFrame({constants.COL_BOOK_ID: book_ids})
 
-        # Prepare descriptions: get unique book_id -> description mapping
-        all_descriptions = descriptions_df[[constants.COL_BOOK_ID, constants.COL_DESCRIPTION]].copy()
-        all_descriptions[constants.COL_DESCRIPTION] = all_descriptions[constants.COL_DESCRIPTION].fillna("")
+        for i in range(embeddings_array.shape[1]):
+            result_df[f'bert_{i}'] = embeddings_array[:, i]
 
-        # Get unique books and their descriptions
-        unique_books = all_descriptions.drop_duplicates(subset=[constants.COL_BOOK_ID])
-        book_ids = unique_books[constants.COL_BOOK_ID].to_numpy()
-        descriptions = unique_books[constants.COL_DESCRIPTION].to_numpy().tolist()
+        print(f"Loaded BERT embeddings: {embeddings_array.shape}")
+        return result_df
 
-        # Initialize embeddings dictionary
-        embeddings_dict = {}
+    # Compute new embeddings
+    print("Computing BERT embeddings (this may take a while)...")
+    print(f"Using model: {constants.BERT_MODEL_NAME}")
 
-        # Process descriptions in batches
-        num_batches = (len(descriptions) + config.BERT_BATCH_SIZE - 1) // config.BERT_BATCH_SIZE
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f"Using device: {device}")
 
-        with torch.no_grad():
-            for batch_idx in tqdm(range(num_batches), desc="Processing BERT batches", unit="batch"):
-                start_idx = batch_idx * config.BERT_BATCH_SIZE
-                end_idx = min(start_idx + config.BERT_BATCH_SIZE, len(descriptions))
-                batch_descriptions = descriptions[start_idx:end_idx]
-                batch_book_ids = book_ids[start_idx:end_idx]
+    tokenizer = AutoTokenizer.from_pretrained(constants.BERT_MODEL_NAME)
+    model = AutoModel.from_pretrained(constants.BERT_MODEL_NAME).to(device)
+    model.eval()
 
-                # Tokenize batch
-                encoded = tokenizer(
-                    batch_descriptions,
-                    padding=True,
-                    truncation=True,
-                    max_length=config.BERT_MAX_LENGTH,
-                    return_tensors="pt",
-                )
+    embeddings_dict = {}
 
-                # Move to device
-                encoded = {k: v.to(config.BERT_DEVICE) for k, v in encoded.items()}
+    with torch.no_grad():
+        for idx, row in tqdm(descriptions_df.iterrows(), 
+                           total=len(descriptions_df),
+                           desc="BERT encoding",
+                           mininterval=1.0):
+            book_id = row[constants.COL_BOOK_ID]
+            description = row[constants.COL_DESCRIPTION]
 
-                # Get model outputs
-                outputs = model(**encoded)
+            if pd.isna(description):
+                description = ""
 
-                # Mean pooling: average over sequence length dimension
-                # outputs.last_hidden_state shape: (batch_size, seq_len, hidden_size)
-                attention_mask = encoded["attention_mask"]
-                # Expand attention mask to match hidden_size dimension for broadcasting
-                attention_mask_expanded = attention_mask.unsqueeze(-1).expand(outputs.last_hidden_state.size()).float()
+            # Tokenize
+            inputs = tokenizer(
+                str(description),
+                max_length=constants.BERT_MAX_LENGTH,
+                truncation=True,
+                padding='max_length',
+                return_tensors='pt'
+            ).to(device)
 
-                # Sum embeddings, weighted by attention mask
-                sum_embeddings = torch.sum(outputs.last_hidden_state * attention_mask_expanded, dim=1)
-                # Sum attention mask values for normalization
-                sum_mask = torch.clamp(attention_mask_expanded.sum(dim=1), min=1e-9)
+            # Get embeddings
+            outputs = model(**inputs)
 
-                # Mean pooling
-                mean_pooled = sum_embeddings / sum_mask
+            # Use [CLS] token embedding
+            embedding = outputs.last_hidden_state[:, 0, :].cpu().numpy()[0]
+            embeddings_dict[book_id] = embedding
 
-                # Convert to numpy and store
-                batch_embeddings = mean_pooled.cpu().numpy()
+    # Save cache
+    config.PROCESSED_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    joblib.dump(embeddings_dict, embeddings_path)
+    print(f"Saved BERT embeddings to {embeddings_path}")
 
-                for book_id, embedding in zip(batch_book_ids, batch_embeddings, strict=False):
-                    embeddings_dict[book_id] = embedding
+    # Convert to DataFrame
+    book_ids = []
+    embeddings = []
+    for book_id, emb in embeddings_dict.items():
+        book_ids.append(book_id)
+        embeddings.append(emb)
 
-                # Small pause between batches to let GPU cool down and prevent overheating
-                if config.BERT_DEVICE == "cuda":
-                    time.sleep(0.2)  # 200ms pause between batches
+    embeddings_array = np.array(embeddings)
+    result_df = pd.DataFrame({constants.COL_BOOK_ID: book_ids})
 
-        # Save embeddings for future use
-        joblib.dump(embeddings_dict, embeddings_path)
-        print(f"Saved BERT embeddings to {embeddings_path}")
+    for i in range(embeddings_array.shape[1]):
+        result_df[f'bert_{i}'] = embeddings_array[:, i]
 
-    # Map embeddings to DataFrame rows by book_id
-    df_book_ids = df[constants.COL_BOOK_ID].to_numpy()
-
-    # Create embedding matrix
-    embeddings_list = []
-    for book_id in df_book_ids:
-        if book_id in embeddings_dict:
-            embeddings_list.append(embeddings_dict[book_id])
-        else:
-            # Zero embedding for books without descriptions
-            embeddings_list.append(np.zeros(config.BERT_EMBEDDING_DIM))
-
-    embeddings_array = np.array(embeddings_list)
-
-    # Create DataFrame with BERT features
-    bert_feature_names = [f"bert_{i}" for i in range(config.BERT_EMBEDDING_DIM)]
-    bert_df = pd.DataFrame(embeddings_array, columns=bert_feature_names, index=df.index)
-
-    # Concatenate BERT features with main DataFrame
-    df_with_bert = pd.concat([df.reset_index(drop=True), bert_df.reset_index(drop=True)], axis=1)
-
-    print(f"Added {len(bert_feature_names)} BERT features.")
-    return df_with_bert
+    print(f"Created BERT embeddings: {embeddings_array.shape}")
+    return result_df
 
 
-def handle_missing_values(df: pd.DataFrame, train_df: pd.DataFrame) -> pd.DataFrame:  # noqa: C901
-    """Fills missing values using a defined strategy.
+def create_svd_features(train_df: pd.DataFrame, 
+                       force_recompute: bool = False) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Create SVD-based collaborative filtering features."""
+    svd_path = config.PROCESSED_DATA_DIR / constants.SVD_EMBEDDINGS_FILENAME
 
-    Fills missing values for age, aggregated features, and categorical features
-    to prepare the DataFrame for model training. Uses metrics from the training
-    set (e.g., global mean) to fill NaNs.
+    # Load cached if exists
+    if svd_path.exists() and not force_recompute:
+        print(f"Loading cached SVD embeddings from {svd_path}")
+        svd_data = joblib.load(svd_path)
+        return svd_data['user_embeddings'], svd_data['book_embeddings']
 
-    Args:
-        df (pd.DataFrame): The DataFrame with missing values.
-        train_df (pd.DataFrame): The training data, used for calculating fill metrics.
+    print("Computing SVD embeddings...")
 
-    Returns:
-        pd.DataFrame: The DataFrame with missing values handled.
-    """
-    print("Handling missing values...")
+    # Create user-book interaction matrix
+    interactions = train_df.copy()
 
-    # Calculate global mean from training data for filling
-    # For has_read, this is the proportion of read books
-    global_mean = train_df[config.TARGET].mean()
+    # Map ratings: has_read=0 -> 0, has_read=1 with rating
+    interactions['interaction_score'] = interactions.apply(
+        lambda row: row[constants.COL_RATING] if row[constants.COL_HAS_READ] == 1 else 0,
+        axis=1
+    )
 
-    # Fill age with the median
-    age_median = df[constants.COL_AGE].median()
-    df[constants.COL_AGE] = df[constants.COL_AGE].fillna(age_median)
+    # Pivot to matrix
+    user_book_matrix = interactions.pivot_table(
+        index=constants.COL_USER_ID,
+        columns=constants.COL_BOOK_ID,
+        values='interaction_score',
+        fill_value=0
+    )
 
-    # Fill aggregate features for "cold start" users/items (only if they exist)
-    if constants.F_USER_MEAN_RATING in df.columns:
-        df[constants.F_USER_MEAN_RATING] = df[constants.F_USER_MEAN_RATING].fillna(global_mean)
-    if constants.F_BOOK_MEAN_RATING in df.columns:
-        df[constants.F_BOOK_MEAN_RATING] = df[constants.F_BOOK_MEAN_RATING].fillna(global_mean)
-    if constants.F_AUTHOR_MEAN_RATING in df.columns:
-        df[constants.F_AUTHOR_MEAN_RATING] = df[constants.F_AUTHOR_MEAN_RATING].fillna(global_mean)
+    print(f"User-book matrix shape: {user_book_matrix.shape}")
 
-    if constants.F_USER_RATINGS_COUNT in df.columns:
-        df[constants.F_USER_RATINGS_COUNT] = df[constants.F_USER_RATINGS_COUNT].fillna(0)
-    if constants.F_BOOK_RATINGS_COUNT in df.columns:
-        df[constants.F_BOOK_RATINGS_COUNT] = df[constants.F_BOOK_RATINGS_COUNT].fillna(0)
+    # Apply SVD
+    n_components = min(constants.SVD_N_COMPONENTS, 
+                      min(user_book_matrix.shape) - 1)
 
-    # Fill missing avg_rating from book_data with global mean
-    df[constants.COL_AVG_RATING] = df[constants.COL_AVG_RATING].fillna(global_mean)
+    svd = TruncatedSVD(n_components=n_components, random_state=42)
+    user_factors = svd.fit_transform(user_book_matrix)
+    book_factors = svd.components_.T
 
-    # Fill genre counts with 0
-    df[constants.F_BOOK_GENRES_COUNT] = df[constants.F_BOOK_GENRES_COUNT].fillna(0)
+    # Normalize
+    user_factors = normalize(user_factors, axis=1)
+    book_factors = normalize(book_factors, axis=1)
 
-    # Fill TF-IDF features with 0 (for books without descriptions)
-    tfidf_cols = [col for col in df.columns if col.startswith("tfidf_")]
-    for col in tfidf_cols:
-        df[col] = df[col].fillna(0.0)
+    print(f"SVD user factors shape: {user_factors.shape}")
+    print(f"SVD book factors shape: {book_factors.shape}")
 
-    # Fill BERT features with 0 (for books without descriptions)
-    bert_cols = [col for col in df.columns if col.startswith("bert_")]
-    for col in bert_cols:
-        df[col] = df[col].fillna(0.0)
+    # Convert to DataFrames
+    user_embeddings_df = pd.DataFrame(
+        user_factors,
+        index=user_book_matrix.index,
+        columns=[f'{constants.F_SVD_USER_PREFIX}{i}' for i in range(n_components)]
+    ).reset_index()
 
-    # Fill remaining categorical features with a special value
-    for col in config.CAT_FEATURES:
-        if col in df.columns:
-            if df[col].dtype.name in ("category", "object") and df[col].isna().any():
-                df[col] = df[col].astype(str).fillna(constants.MISSING_CAT_VALUE).astype("category")
-            elif pd.api.types.is_numeric_dtype(df[col].dtype) and df[col].isna().any():
-                df[col] = df[col].fillna(constants.MISSING_NUM_VALUE)
+    book_embeddings_df = pd.DataFrame(
+        book_factors,
+        index=user_book_matrix.columns,
+        columns=[f'{constants.F_SVD_BOOK_PREFIX}{i}' for i in range(n_components)]
+    ).reset_index()
+
+    # Save cache
+    config.PROCESSED_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    joblib.dump({
+        'user_embeddings': user_embeddings_df,
+        'book_embeddings': book_embeddings_df,
+        'svd_model': svd
+    }, svd_path)
+
+    print(f"Saved SVD embeddings to {svd_path}")
+
+    return user_embeddings_df, book_embeddings_df
+
+
+def add_svd_features(df: pd.DataFrame, 
+                    user_embeddings_df: pd.DataFrame,
+                    book_embeddings_df: pd.DataFrame) -> pd.DataFrame:
+    """Add SVD features and compute dot product."""
+    df = df.copy()
+
+    # Merge user embeddings
+    df = df.merge(user_embeddings_df, on=constants.COL_USER_ID, how='left')
+
+    # Merge book embeddings
+    df = df.merge(book_embeddings_df, on=constants.COL_BOOK_ID, how='left')
+
+    # Compute dot product of user and book embeddings
+    user_cols = [col for col in df.columns if col.startswith(constants.F_SVD_USER_PREFIX)]
+    book_cols = [col for col in df.columns if col.startswith(constants.F_SVD_BOOK_PREFIX)]
+
+    if user_cols and book_cols:
+        user_vectors = df[user_cols].fillna(0).values
+        book_vectors = df[book_cols].fillna(0).values
+        df[constants.F_SVD_DOT_PRODUCT] = (user_vectors * book_vectors).sum(axis=1)
 
     return df
 
 
-def create_features(
-    df: pd.DataFrame,
-    book_genres_df: pd.DataFrame,
-    descriptions_df: pd.DataFrame,
-    include_aggregates: bool = False,
-    include_bert: bool = True,
-) -> pd.DataFrame:
-    """Runs the full feature engineering pipeline.
+def compute_user_tag_affinity(user_history: pd.DataFrame, 
+                              book_tags_df: pd.DataFrame) -> Dict[str, float]:
+    """Compute user's affinity for each tag based on reading history."""
+    # Merge user books with their tags
+    user_books = user_history.merge(book_tags_df, on=constants.COL_BOOK_ID, how='left')
 
-    This function orchestrates the calls to add interaction feature, aggregate features
-    (optional), genre features, text features (TF-IDF and BERT), and handle missing values.
+    tag_scores = {}
 
-    Args:
-        df (pd.DataFrame): The merged DataFrame from `data_processing`.
-        book_genres_df (pd.DataFrame): DataFrame mapping books to genres.
-        descriptions_df (pd.DataFrame): DataFrame with book descriptions.
-        include_aggregates (bool): If True, compute aggregate features. Defaults to False.
-            Aggregates are typically computed separately during training to avoid data leakage.
-        include_bert (bool): If True, compute BERT embeddings. Defaults to True.
-            Set to False for faster testing.
+    for _, row in user_books.iterrows():
+        tags = row.get('tags', [])
+        if not isinstance(tags, list):
+            continue
 
-    Returns:
-        pd.DataFrame: The final DataFrame with all features engineered.
-    """
-    print("Starting feature engineering pipeline...")
-    train_df = df[df[constants.COL_SOURCE] == constants.VAL_SOURCE_TRAIN].copy()
+        rating = row.get(constants.COL_RATING, 3)
+        weight = rating / 5.0  # Normalize to [0, 1]
 
-    # Add interaction feature first (must be computed before temporal split)
-    # This feature helps distinguish cold candidates from interacted books
-    df = add_interaction_feature(df, train_df)
+        for tag in tags:
+            tag_scores[tag] = tag_scores.get(tag, 0) + weight
 
-    # Aggregate features are computed separately during training to ensure
-    # no data leakage from validation set timestamps
-    if include_aggregates:
-        df = add_aggregate_features(df, train_df)
+    # Normalize by total interactions
+    if tag_scores and len(user_books) > 0:
+        for tag in tag_scores:
+            tag_scores[tag] /= len(user_books)
 
+    return tag_scores
+
+
+def add_user_tag_affinity_features(df: pd.DataFrame, 
+                                   train_df: pd.DataFrame,
+                                   book_tags_df: pd.DataFrame) -> pd.DataFrame:
+    """Add user tag affinity features."""
+    df = df.copy()
+
+    # Ensure tags and tag_count columns exist
+    if 'tags' not in df.columns or 'tag_count' not in df.columns:
+        # Merge only if not present
+        df = df.merge(
+            book_tags_df[[constants.COL_BOOK_ID, 'tags', 'tag_count']],
+            on=constants.COL_BOOK_ID, 
+            how='left'
+        )
+
+    # Ensure tags is list type
+    if 'tags' in df.columns:
+        df['tags'] = df['tags'].fillna('').apply(lambda x: x if isinstance(x, list) else [])
+    else:
+        df['tags'] = [[] for _ in range(len(df))]
+
+    # Ensure tag_count exists
+    if 'tag_count' not in df.columns:
+        df['tag_count'] = df['tags'].apply(len)
+    else:
+        df['tag_count'] = df['tag_count'].fillna(0)
+
+    # Compute user profiles
+    user_profiles = {}
+    for user_id in tqdm(train_df[constants.COL_USER_ID].unique(),
+                        desc="Computing user tag profiles",
+                        mininterval=1.0):
+        user_history = train_df[train_df[constants.COL_USER_ID] == user_id]
+        user_profiles[user_id] = compute_user_tag_affinity(user_history, book_tags_df)
+
+    # Compute affinity scores
+    affinity_scores = []
+    top_tag_matches = []
+
+    for _, row in df.iterrows():
+        user_id = row[constants.COL_USER_ID]
+        book_tags = row.get('tags', [])
+        user_profile = user_profiles.get(user_id, {})
+
+        if not book_tags or not user_profile:
+            affinity_scores.append(0.0)
+            top_tag_matches.append(0)
+            continue
+
+        # Average affinity for book's tags
+        scores = [user_profile.get(tag, 0) for tag in book_tags]
+        affinity_scores.append(np.mean(scores) if scores else 0.0)
+
+        # Check if any of book's tags is in user's top tags
+        top_user_tags = sorted(user_profile.keys(), 
+                              key=lambda x: user_profile[x], 
+                              reverse=True)[:5]
+        top_tag_matches.append(int(any(tag in top_user_tags for tag in book_tags)))
+
+    df[constants.F_USER_TAG_AFFINITY] = affinity_scores
+    df[constants.F_USER_TOP_TAG_MATCH] = top_tag_matches
+
+    # Tag diversity
+    df[constants.F_USER_TAG_DIVERSITY] = df[constants.COL_USER_ID].map(
+        lambda uid: len(user_profiles.get(uid, {}))
+    )
+
+    return df
+
+
+def add_genre_features(df: pd.DataFrame, 
+                      book_genres_df: pd.DataFrame) -> pd.DataFrame:
+    """Add genre-based features."""
+    df = df.copy()
+
+    # Count genres per book
+    genre_counts = book_genres_df.groupby(constants.COL_BOOK_ID).size().reset_index(name='genre_count')
+    df = df.merge(genre_counts, on=constants.COL_BOOK_ID, how='left')
+    df['genre_count'] = df['genre_count'].fillna(0)
+
+    return df
+
+
+def add_book_popularity_features(df: pd.DataFrame, 
+                                 descriptions_df: pd.DataFrame) -> pd.DataFrame:
+    """Add book popularity and metadata features."""
+    df = df.copy()
+
+    # Merge descriptions
+    df = df.merge(descriptions_df[[constants.COL_BOOK_ID, constants.COL_DESCRIPTION]],
+                  on=constants.COL_BOOK_ID, how='left')
+
+    df[constants.COL_DESCRIPTION] = df[constants.COL_DESCRIPTION].fillna('')
+
+    # Description length features
+    df[constants.F_DESCRIPTION_LENGTH] = df[constants.COL_DESCRIPTION].str.len()
+    df[constants.F_DESCRIPTION_WORD_COUNT] = df[constants.COL_DESCRIPTION].str.split().str.len()
+
+    # Keyword-based popularity indicators
+    desc_lower = df[constants.COL_DESCRIPTION].str.lower()
+    df[constants.F_HAS_BESTSELLER] = desc_lower.str.contains('бестселлер|bestseller', na=False).astype(int)
+    df[constants.F_HAS_AWARD] = desc_lower.str.contains('премия|награда|award', na=False).astype(int)
+    df[constants.F_HAS_MOVIE] = desc_lower.str.contains('фильм|сериал|экранизация|movie', na=False).astype(int)
+    df[constants.F_HAS_CLASSIC] = desc_lower.str.contains('классика|classic', na=False).astype(int)
+    df[constants.F_HAS_SERIES] = desc_lower.str.contains('серия|цикл|series', na=False).astype(int)
+
+    # Popularity score (composite)
+    df[constants.F_POPULARITY_SCORE] = (
+        df[constants.F_HAS_BESTSELLER] * 3 +
+        df[constants.F_HAS_AWARD] * 2 +
+        df[constants.F_HAS_MOVIE] * 2 +
+        df[constants.F_HAS_CLASSIC] * 1 +
+        df[constants.F_HAS_SERIES] * 1
+    )
+
+    return df
+
+
+def handle_missing_values(df: pd.DataFrame, train_df: pd.DataFrame) -> pd.DataFrame:
+    """Handle missing values in features."""
+    df = df.copy()
+
+    # Numeric columns
+    numeric_cols = df.select_dtypes(include=[np.number]).columns
+    for col in numeric_cols:
+        if df[col].isna().any():
+            fill_value = train_df[col].median() if col in train_df.columns else constants.MISSING_NUM_VALUE
+            df[col] = df[col].fillna(fill_value)
+
+    # Categorical columns
+    categorical_cols = df.select_dtypes(include=['object', 'category']).columns
+    for col in categorical_cols:
+        if df[col].isna().any():
+            df[col] = df[col].fillna(constants.MISSING_CAT_VALUE)
+
+    return df
+
+
+def create_features_full(df: pd.DataFrame,
+                        train_df: pd.DataFrame,
+                        book_genres_df: pd.DataFrame,
+                        descriptions_df: pd.DataFrame,
+                        book_tags_df: Optional[pd.DataFrame] = None,
+                        user_svd_embeddings: Optional[pd.DataFrame] = None,
+                        book_svd_embeddings: Optional[pd.DataFrame] = None,
+                        bert_embeddings: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    """Create all features for the dataset."""
+    print("Creating features...")
+    df = df.copy()
+
+    # 1. Basic book metadata features
+    print("Adding book popularity features...")
+    df = add_book_popularity_features(df, descriptions_df)
+
+    # 2. Genre features
+    print("Adding genre features...")
     df = add_genre_features(df, book_genres_df)
-    df = add_text_features(df, train_df, descriptions_df)
-    if include_bert:
-        df = add_bert_features(df, train_df, descriptions_df)
-    else:
-        print("BERT features disabled (include_bert=False)")
-    df = handle_missing_values(df, train_df)
 
-    # Convert categorical columns to pandas 'category' dtype for LightGBM
-    for col in config.CAT_FEATURES:
-        if col in df.columns:
-            df[col] = df[col].astype("category")
+    # 3. Tag features
+    if book_tags_df is not None:
+        print("Adding tag features...")
+        df = create_tag_features_for_books(df, book_tags_df)
+        df = add_user_tag_affinity_features(df, train_df, book_tags_df)
 
-    print("Feature engineering complete.")
+    # 4. BERT embeddings
+    if bert_embeddings is not None and getattr(config, 'USE_BERT_EMBEDDINGS', False):
+        print("Adding BERT embeddings...")
+        df = df.merge(bert_embeddings, on=constants.COL_BOOK_ID, how='left')
+
+    # 5. SVD collaborative features
+    if (user_svd_embeddings is not None and 
+        book_svd_embeddings is not None and 
+        getattr(config, 'USE_SVD_FEATURES', True)):
+        print("Adding SVD features...")
+        df = add_svd_features(df, user_svd_embeddings, book_svd_embeddings)
+
+    print(f"Final feature count: {len(df.columns)}")
+
     return df
 
+
+def create_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Simplified feature creation for backward compatibility."""
+    # This is a simplified version that doesn't require all the extra data
+    # Use this for quick processing when full pipeline is not needed
+    return df
