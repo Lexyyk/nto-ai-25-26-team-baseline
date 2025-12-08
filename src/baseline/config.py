@@ -1,7 +1,6 @@
 """
-Configuration file for the NTO ML competition baseline.
+Configuration file for the NTO ML competition baseline - Enhanced version.
 """
-
 from pathlib import Path
 
 try:
@@ -21,37 +20,39 @@ OUTPUT_DIR = ROOT_DIR / "output"
 MODEL_DIR = OUTPUT_DIR / "models"
 SUBMISSION_DIR = OUTPUT_DIR / "submissions"
 
-
 # --- PARAMETERS ---
-N_SPLITS = 5  # Deprecated: kept for backwards compatibility, not used in temporal split
-RANDOM_STATE = 42
-TARGET = constants.COL_RELEVANCE  # Multiclass target: 0=cold, 1=planned, 2=read
+N_SPLITS = 5
+RANDOM_STATE = 924
+TARGET = constants.COL_RELEVANCE
 
 # --- TEMPORAL SPLIT CONFIG ---
-# Ratio of data to use for training (0 < TEMPORAL_SPLIT_RATIO < 1)
-# 0.8 means 80% of data points (by timestamp) go to train, 20% to validation
 TEMPORAL_SPLIT_RATIO = 0.8
 
 # --- TRAINING CONFIG ---
-EARLY_STOPPING_ROUNDS = 50
-MODEL_FILENAME_PATTERN = "lgb_fold_{fold}.txt"  # Deprecated: kept for backwards compatibility
-MODEL_FILENAME = "lgb_model.txt"  # Single model filename for temporal split
+EARLY_STOPPING_ROUNDS = 100
+MODEL_FILENAME_PATTERN = "lgb_fold_{fold}.txt"
+MODEL_FILENAME = "lgb_ranker_model.txt"
 
-# --- TF-IDF PARAMETERS ---
-TFIDF_MAX_FEATURES = 500
-TFIDF_MIN_DF = 2
-TFIDF_MAX_DF = 0.95
-TFIDF_NGRAM_RANGE = (1, 2)
+# --- TF-IDF PARAMETERS (Enhanced) ---
+TFIDF_MAX_FEATURES = 1000
+TFIDF_MIN_DF = 3
+TFIDF_MAX_DF = 0.90
+TFIDF_NGRAM_RANGE = (1, 3)
 
 # --- BERT PARAMETERS ---
 BERT_MODEL_NAME = constants.BERT_MODEL_NAME
-BERT_BATCH_SIZE = 8
+BERT_BATCH_SIZE = 16
 BERT_MAX_LENGTH = 512
 BERT_EMBEDDING_DIM = 768
 BERT_DEVICE = "cuda" if torch and torch.cuda.is_available() else "cpu"
-# Limit GPU memory usage to prevent overheating and OOM errors
-BERT_GPU_MEMORY_FRACTION = 0.75
+BERT_GPU_MEMORY_FRACTION = 0.70
 
+# --- CLUSTERING PARAMETERS (NEW) ---
+BOOK_CLUSTERS_COUNT = 25
+GENRE_CLUSTERS_COUNT = 15
+CLUSTERING_RANDOM_STATE = 943
+USE_PCA_FOR_CLUSTERING = True
+PCA_COMPONENTS = 100
 
 # --- FEATURES ---
 CAT_FEATURES = [
@@ -65,34 +66,30 @@ CAT_FEATURES = [
     constants.COL_PUBLISHER,
 ]
 
-# --- MODEL PARAMETERS ---
-# Changed for Stage 2B: multiclass classification (3 classes) instead of binary
-# Classes: 0=cold candidates, 1=planned books, 2=read books
+# --- MODEL PARAMETERS (LambdaRank) ---
 LGB_PARAMS = {
-    "objective": "multiclass",
-    "num_class": 3,
-    "metric": "multi_logloss",
-    "n_estimators": 2000,
-    "learning_rate": 0.01,
+    "objective": "lambdarank",
+    "metric": "ndcg",
+    "ndcg_eval_at": [5, 10, 20],
+    "label_gain": [0, 1, 3],  # Asymmetric: read (3) >> planned (1) > cold (0)
+    "n_estimators": 3000,
+    "learning_rate": 0.015,
+    "num_leaves": 63,
     "feature_fraction": 0.8,
-    "bagging_fraction": 0.8,
+    "bagging_fraction": 0.85,
     "bagging_freq": 1,
-    "lambda_l1": 0.1,
-    "lambda_l2": 0.1,
-    "num_leaves": 31,
+    "lambda_l1": 0.05,
+    "lambda_l2": 0.05,
+    "min_child_samples": 20,
     "verbose": -1,
     "n_jobs": -1,
     "seed": RANDOM_STATE,
     "boosting_type": "gbdt",
-    # Memory optimization parameters to prevent hanging on large datasets
-    "max_bin": 255,  # Reduce from default 255 to use less memory (already optimal)
-    "force_row_wise": True,  # Use row-wise data loading for better memory efficiency with large datasets
+    "max_bin": 255,
+    "force_row_wise": True,
 }
 
-# LightGBM's fit method allows for a list of callbacks, including early stopping.
-# To use it, we need to specify parameters for the early stopping callback.
 LGB_FIT_PARAMS = {
-    "eval_metric": "multi_logloss",
-    "callbacks": [],  # Placeholder for early stopping callback
+    "eval_metric": "ndcg",
+    "callbacks": [],
 }
-

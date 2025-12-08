@@ -58,4 +58,3 @@ ignore = [
     "PD901", # Allow using the generic variable name `df`
 ]
 per-file-ignores = { "tests/**/*" = ["ARG001", "ARG002"] }
-

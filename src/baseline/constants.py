@@ -64,4 +64,3 @@ MISSING_NUM_VALUE = -1
 PREDICTION_MIN_VALUE = 0
 PREDICTION_MAX_VALUE = 2  # Changed: now 3 classes (0, 1, 2) instead of regression
 MAX_RANKING_LENGTH = 20
-
