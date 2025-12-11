@@ -17,6 +17,7 @@ from . import config, constants
 from .evaluate import dcg_at_k, ndcg_at_k
 from .features import add_aggregate_features, handle_missing_values
 from .temporal_split import get_split_date_from_ratio, temporal_split_by_date
+from .feature_importance import plot_feature_importance, analyze_feature_correlations, calculate_permutation_importance
 
 
 def train() -> None:
@@ -216,6 +217,40 @@ def train() -> None:
         json.dump(features, f)
     print(f"Feature list saved to {features_path}")
 
+    # Анализ важности признаков
+    print("\nAnalyzing feature importance...")
+    
+    # 1. Встроенная важность признаков LightGBM
+    importance_df = plot_feature_importance(model.booster_, features, top_n=30)
+    
+    # Сохраняем важность признаков в файл
+    importance_path = config.MODEL_DIR / "feature_importance.csv"
+    importance_df.to_csv(importance_path, index=False)
+    print(f"Feature importance saved to {importance_path}")
+    
+    # 2. Анализ корреляций
+    try:
+        train_correlations = analyze_feature_correlations(train_split_final, target=config.TARGET)
+        if train_correlations is not None:
+            corr_path = config.MODEL_DIR / "feature_correlations.csv"
+            train_correlations.to_csv(corr_path)
+            print(f"Feature correlations saved to {corr_path}")
+    except Exception as e:
+        print(f"Could not calculate correlations: {e}")
+    
+    # 3. Пермутационная важность (опционально, может быть долго)
+    if len(X_val) < 10000:  # Только для небольших валидационных наборов
+        try:
+            perm_importance = calculate_permutation_importance(
+                model, X_val, y_val, features, n_repeats=3
+            )
+            perm_path = config.MODEL_DIR / "permutation_importance.csv"
+            perm_importance.to_csv(perm_path, index=False)
+            print(f"Permutation importance saved to {perm_path}")
+        except Exception as e:
+            print(f"Could not calculate permutation importance: {e}")
+    else:
+        print("Skipping permutation importance due to large validation set size")
     print("\nTraining complete.")
 
 

@@ -4,6 +4,7 @@ Data loading and merging script.
 
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from . import config, constants
@@ -125,6 +126,95 @@ def load_and_merge_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.
 
     print(f"Merged train data shape: {train_df.shape}")
     return train_df, targets_df, candidates_df, book_genres_df, book_descriptions_df
+
+
+def add_negative_samples(train_df: pd.DataFrame, book_data_df: pd.DataFrame,
+                        negative_ratio: float = 1.0, random_state: int = 42) -> pd.DataFrame:
+    """Adds negative samples (relevance=0) to the training data.
+
+    For each user, samples books they haven't interacted with as negative examples.
+    This helps the model learn to distinguish between books users are interested in
+    vs books they are not interested in.
+
+    Args:
+        train_df: Original training DataFrame with positive interactions
+        book_data_df: DataFrame with all available books
+        negative_ratio: Ratio of negative samples to positive samples per user
+        random_state: Random seed for reproducibility
+
+    Returns:
+        pd.DataFrame: Training DataFrame with negative samples added
+    """
+    print(f"Adding negative samples with ratio {negative_ratio}...")
+
+    # Get all available book IDs from catalog
+    all_book_ids = set(book_data_df[constants.COL_BOOK_ID].unique())
+    print(f"Total books in catalog: {len(all_book_ids):,}")
+
+    # Group interactions by user
+    user_interactions = train_df.groupby(constants.COL_USER_ID)[constants.COL_BOOK_ID].apply(set).to_dict()
+    print(f"Users in training: {len(user_interactions):,}")
+
+    # Set random seed for reproducibility
+    np.random.seed(random_state)
+
+    negative_samples = []
+
+    for user_id, interacted_books in user_interactions.items():
+        # Calculate how many negative samples to add for this user
+        num_positives = len(interacted_books)
+        num_negatives = int(num_positives * negative_ratio)
+
+        # Get books this user hasn't interacted with
+        available_negatives = list(all_book_ids - interacted_books)
+
+        if len(available_negatives) < num_negatives:
+            print(f"Warning: User {user_id} has only {len(available_negatives)} available negative samples, "
+                  f"requested {num_negatives}. Using all available.")
+            num_negatives = len(available_negatives)
+
+        # Sample negative books
+        if num_negatives > 0:
+            sampled_negatives = np.random.choice(
+                available_negatives,
+                size=num_negatives,
+                replace=False
+            )
+
+            # Create negative sample rows
+            for book_id in sampled_negatives:
+                # Find an example row from this user to copy metadata from
+                user_row = train_df[train_df[constants.COL_USER_ID] == user_id].iloc[0].copy()
+
+                # Modify for negative sample
+                user_row[constants.COL_BOOK_ID] = book_id
+                user_row[constants.COL_HAS_READ] = 0  # Not read
+                user_row[constants.COL_RELEVANCE] = 0  # Cold candidate relevance
+
+                # Set a default timestamp (could be any, since it's negative)
+                # Use a timestamp that's clearly not a real interaction
+                if pd.isna(user_row[constants.COL_TIMESTAMP]):
+                    user_row[constants.COL_TIMESTAMP] = pd.Timestamp('2000-01-01')
+
+                negative_samples.append(user_row)
+
+    if negative_samples:
+        negative_df = pd.DataFrame(negative_samples)
+        print(f"Added {len(negative_df):,} negative samples")
+
+        # Combine positive and negative samples
+        combined_df = pd.concat([train_df, negative_df], ignore_index=True)
+        print(f"Combined dataset: {len(combined_df):,} rows "
+              f"({len(train_df):,} positive + {len(negative_df):,} negative)")
+
+        # Verify relevance distribution
+        relevance_counts = combined_df[constants.COL_RELEVANCE].value_counts().sort_index()
+        print(f"Relevance distribution: {dict(relevance_counts)}")
+
+        return combined_df
+    else:
+        print("No negative samples added")
+        return train_df.copy()
 
 
 def expand_candidates(candidates_df: pd.DataFrame) -> pd.DataFrame:

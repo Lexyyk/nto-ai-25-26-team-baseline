@@ -13,7 +13,179 @@ from tqdm import tqdm
 from transformers import AutoModel, AutoTokenizer
 
 from . import config, constants
+# Добавить в начало файла после импортов
+from datetime import datetime
 
+# Новые функции для временных признаков
+def add_temporal_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Добавляет временные признаки из timestamp."""
+    print("Adding temporal features...")
+    
+    if constants.COL_TIMESTAMP not in df.columns:
+        return df
+    
+    # Преобразуем timestamp в datetime
+    df[constants.COL_TIMESTAMP] = pd.to_datetime(df[constants.COL_TIMESTAMP])
+    
+    # Извлекаем компоненты времени
+    df['hour'] = df[constants.COL_TIMESTAMP].dt.hour.astype('int8')
+    df['day_of_week'] = df[constants.COL_TIMESTAMP].dt.dayofweek.astype('int8')
+    df['month'] = df[constants.COL_TIMESTAMP].dt.month.astype('int8')
+    df['year'] = df[constants.COL_TIMESTAMP].dt.year.astype('int16')
+    df['day_of_month'] = df[constants.COL_TIMESTAMP].dt.day.astype('int8')
+    
+    # Признаки активности
+    df['is_weekend'] = df['day_of_week'].isin([5, 6]).astype('int8')
+    df['is_working_hours'] = ((df['hour'] >= 9) & (df['hour'] <= 18)).astype('int8')
+    
+    print(f"  - Added {6} temporal features")
+    return df
+
+def add_user_activity_features(df: pd.DataFrame, train_df: pd.DataFrame) -> pd.DataFrame:
+    """Добавляет признаки активности пользователей."""
+    print("Adding user activity features...")
+    
+    # Активность пользователей в train
+    user_stats = train_df.groupby(constants.COL_USER_ID).agg({
+        constants.COL_HAS_READ: ['sum', 'count'],
+        constants.COL_TIMESTAMP: ['min', 'max']
+    }).reset_index()
+    
+    user_stats.columns = [
+        constants.COL_USER_ID,
+        'user_read_count',
+        'user_total_interactions',
+        'user_first_activity',
+        'user_last_activity'
+    ]
+    
+    # Вычисляем дополнительные признаки
+    user_stats['user_read_ratio'] = user_stats['user_read_count'] / user_stats['user_total_interactions'].clip(1)
+    user_stats['user_activity_days'] = (user_stats['user_last_activity'] - user_stats['user_first_activity']).dt.days + 1
+    user_stats['user_daily_interaction_rate'] = user_stats['user_total_interactions'] / user_stats['user_activity_days'].clip(1)
+    
+    # Объединяем с основным датафреймом
+    df = df.merge(user_stats.drop(columns=['user_first_activity', 'user_last_activity']), 
+                  on=constants.COL_USER_ID, how='left')
+    
+    print(f"  - Added {len(user_stats.columns) - 1} user activity features")
+    return df
+
+def add_book_popularity_features(df: pd.DataFrame, train_df: pd.DataFrame) -> pd.DataFrame:
+    """Добавляет признаки популярности книг."""
+    print("Adding book popularity features...")
+    
+    # Статистика по книгам в train
+    book_stats = train_df.groupby(constants.COL_BOOK_ID).agg({
+        constants.COL_HAS_READ: ['sum', 'count', 'mean'],
+        constants.COL_USER_ID: 'nunique'
+    }).reset_index()
+    
+    book_stats.columns = [
+        constants.COL_BOOK_ID,
+        'book_read_count',
+        'book_total_interactions',
+        'book_read_ratio',
+        'book_unique_users'
+    ]
+    
+    # Дополнительные метрики популярности
+    book_stats['book_popularity_score'] = (
+        book_stats['book_read_count'] * 2 + 
+        book_stats['book_unique_users']
+    )
+    
+    # Объединяем с основным датафреймом
+    df = df.merge(book_stats, on=constants.COL_BOOK_ID, how='left')
+    
+    print(f"  - Added {len(book_stats.columns) - 1} book popularity features")
+    return df
+
+def add_author_features(df: pd.DataFrame, train_df: pd.DataFrame) -> pd.DataFrame:
+    """Добавляет признаки авторов."""
+    print("Adding author features...")
+    
+    # Статистика по авторам
+    author_stats = train_df.groupby(constants.COL_AUTHOR_ID).agg({
+        constants.COL_HAS_READ: ['mean', 'count'],
+        constants.COL_BOOK_ID: 'nunique',
+        constants.COL_USER_ID: 'nunique'
+    }).reset_index()
+    
+    author_stats.columns = [
+        constants.COL_AUTHOR_ID,
+        'author_read_ratio',
+        'author_total_interactions',
+        'author_unique_books',
+        'author_unique_users'
+    ]
+    
+    # Признак популярности автора
+    author_stats['author_popularity'] = (
+        author_stats['author_total_interactions'] * 0.4 +
+        author_stats['author_unique_users'] * 0.6
+    )
+    
+    # Объединяем с основным датафреймом
+    df = df.merge(author_stats, on=constants.COL_AUTHOR_ID, how='left')
+    
+    print(f"  - Added {len(author_stats.columns) - 1} author features")
+    return df
+
+def add_genre_interaction_features(df: pd.DataFrame, train_df: pd.DataFrame, book_genres_df: pd.DataFrame) -> pd.DataFrame:
+    """Добавляет признаки взаимодействия пользователя с жанрами."""
+    print("Adding genre interaction features...")
+    
+    # Соединяем train с жанрами
+    train_with_genres = train_df.merge(
+        book_genres_df[[constants.COL_BOOK_ID, constants.COL_GENRE_ID]],
+        on=constants.COL_BOOK_ID,
+        how='left'
+    )
+    
+    # Предпочтения пользователей по жанрам
+    user_genre_pref = train_with_genres.groupby(
+        [constants.COL_USER_ID, constants.COL_GENRE_ID]
+    ).agg({
+        constants.COL_HAS_READ: ['sum', 'count', 'mean']
+    }).reset_index()
+    
+    user_genre_pref.columns = [
+        constants.COL_USER_ID,
+        constants.COL_GENRE_ID,
+        'user_genre_read_count',
+        'user_genre_interaction_count',
+        'user_genre_read_ratio'
+    ]
+    
+    # Для каждого пользователя вычисляем любимый жанр
+    user_top_genre = user_genre_pref.loc[
+        user_genre_pref.groupby(constants.COL_USER_ID)['user_genre_interaction_count'].idxmax()
+    ][[constants.COL_USER_ID, constants.COL_GENRE_ID]]
+    user_top_genre.columns = [constants.COL_USER_ID, 'user_top_genre_id']
+    
+    # Добавляем жанры книг в основной датафрейм
+    df_with_genres = df.merge(
+        book_genres_df[[constants.COL_BOOK_ID, constants.COL_GENRE_ID]],
+        on=constants.COL_BOOK_ID,
+        how='left'
+    )
+    
+    # Объединяем все обратно
+    df_with_genres = df_with_genres.merge(user_top_genre, on=constants.COL_USER_ID, how='left')
+    
+    # Признак совпадения жанра книги с любимым жанром пользователя
+    df_with_genres['genre_match'] = (
+        df_with_genres[constants.COL_GENRE_ID] == df_with_genres['user_top_genre_id']
+    ).astype('int8')
+    
+    # Удаляем временные колонки
+    df_with_genres = df_with_genres.drop(columns=[constants.COL_GENRE_ID, 'user_top_genre_id'])
+    
+    print("  - Added genre interaction features")
+    return df_with_genres
+
+# Обновляем функцию create_features в features.py
 
 def add_interaction_feature(df: pd.DataFrame, train_df: pd.DataFrame) -> pd.DataFrame:
     """Adds binary interaction feature indicating if (user_id, book_id) pair exists in train data.
@@ -384,48 +556,47 @@ def create_features(
     include_aggregates: bool = False,
     include_bert: bool = True,
 ) -> pd.DataFrame:
-    """Runs the full feature engineering pipeline.
-
-    This function orchestrates the calls to add interaction feature, aggregate features
-    (optional), genre features, text features (TF-IDF and BERT), and handle missing values.
-
-    Args:
-        df (pd.DataFrame): The merged DataFrame from `data_processing`.
-        book_genres_df (pd.DataFrame): DataFrame mapping books to genres.
-        descriptions_df (pd.DataFrame): DataFrame with book descriptions.
-        include_aggregates (bool): If True, compute aggregate features. Defaults to False.
-            Aggregates are typically computed separately during training to avoid data leakage.
-        include_bert (bool): If True, compute BERT embeddings. Defaults to True.
-            Set to False for faster testing.
-
-    Returns:
-        pd.DataFrame: The final DataFrame with all features engineered.
-    """
+    """Runs the full feature engineering pipeline."""
     print("Starting feature engineering pipeline...")
     train_df = df[df[constants.COL_SOURCE] == constants.VAL_SOURCE_TRAIN].copy()
-
-    # Add interaction feature first (must be computed before temporal split)
-    # This feature helps distinguish cold candidates from interacted books
+    
+    # 1. Добавляем временные признаки
+    df = add_temporal_features(df)
+    
+    # 2. Добавляем признаки взаимодействия
     df = add_interaction_feature(df, train_df)
-
-    # Aggregate features are computed separately during training to ensure
-    # no data leakage from validation set timestamps
+    
+    # 3. Агрегатные признаки (отдельно для избежания утечки)
     if include_aggregates:
         df = add_aggregate_features(df, train_df)
-
+    
+    # 4. Новые признаки активности пользователей
+    df = add_user_activity_features(df, train_df)
+    
+    # 5. Новые признаки популярности книг
+    df = add_book_popularity_features(df, train_df)
+    
+    # 6. Новые признаки авторов
+    df = add_author_features(df, train_df)
+    
+    # 7. Жанровые признаки
     df = add_genre_features(df, book_genres_df)
+    df = add_genre_interaction_features(df, train_df, book_genres_df)
+    
+    # 8. Текстовые признаки
     df = add_text_features(df, train_df, descriptions_df)
     if include_bert:
         df = add_bert_features(df, train_df, descriptions_df)
     else:
         print("BERT features disabled (include_bert=False)")
+    
+    # 9. Обработка пропусков
     df = handle_missing_values(df, train_df)
-
-    # Convert categorical columns to pandas 'category' dtype for LightGBM
+    
+    # 10. Конвертируем категориальные колонки
     for col in config.CAT_FEATURES:
         if col in df.columns:
             df[col] = df[col].astype("category")
-
+    
     print("Feature engineering complete.")
     return df
-

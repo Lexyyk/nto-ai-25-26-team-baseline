@@ -52,8 +52,29 @@ BERT_DEVICE = "cuda" if torch and torch.cuda.is_available() else "cpu"
 # Limit GPU memory usage to prevent overheating and OOM errors
 BERT_GPU_MEMORY_FRACTION = 0.75
 
+# Добавить в config.py после CAT_FEATURES
 
-# --- FEATURES ---
+# --- NEW FEATURES CONFIG ---
+ENABLE_TEMPORAL_FEATURES = True
+ENABLE_SEQUENCE_FEATURES = True
+ENABLE_GENRE_INTERACTION_FEATURES = True
+MAX_SEQUENCE_LENGTH = 50
+
+# --- NEGATIVE SAMPLING CONFIG ---
+ENABLE_NEGATIVE_SAMPLING = True
+NEGATIVE_SAMPLING_RATIO = 1.0  # Ratio of negative samples to positive samples per user
+
+# Дополнительные категориальные признаки
+NEW_CAT_FEATURES = [
+    'hour',
+    'day_of_week',
+    'month',
+    'year',
+    'day_of_month',
+    'user_top_genre_id'
+]
+
+# Обновленный список категориальных признаков
 CAT_FEATURES = [
     constants.COL_USER_ID,
     constants.COL_BOOK_ID,
@@ -63,30 +84,37 @@ CAT_FEATURES = [
     constants.COL_PUBLICATION_YEAR,
     constants.COL_LANGUAGE,
     constants.COL_PUBLISHER,
-]
+] + NEW_CAT_FEATURES
 
-# --- MODEL PARAMETERS ---
-# Changed for Stage 2B: multiclass classification (3 classes) instead of binary
-# Classes: 0=cold candidates, 1=planned books, 2=read books
+# Обновленные параметры LightGBM для улучшения качества
 LGB_PARAMS = {
     "objective": "multiclass",
     "num_class": 3,
     "metric": "multi_logloss",
-    "n_estimators": 2000,
-    "learning_rate": 0.01,
-    "feature_fraction": 0.8,
+    "n_estimators": 3000,  # Увеличили количество деревьев
+    "learning_rate": 0.005,  # Уменьшили learning rate для более точного обучения
+    "feature_fraction": 0.7,  # Уменьшили fraction признаков
     "bagging_fraction": 0.8,
-    "bagging_freq": 1,
-    "lambda_l1": 0.1,
-    "lambda_l2": 0.1,
-    "num_leaves": 31,
+    "bagging_freq": 2,  # Чаще делаем бэггинг
+    "lambda_l1": 0.5,  # Увеличили L1 регуляризацию
+    "lambda_l2": 1.0,  # Увеличили L2 регуляризацию
+    "num_leaves": 127,  # Увеличили количество листьев для сложных паттернов
+    "min_child_samples": 50,  # Минимум образцов в листе
+    "max_depth": -1,  # Не ограничиваем глубину
     "verbose": -1,
     "n_jobs": -1,
     "seed": RANDOM_STATE,
     "boosting_type": "gbdt",
-    # Memory optimization parameters to prevent hanging on large datasets
-    "max_bin": 255,  # Reduce from default 255 to use less memory (already optimal)
-    "force_row_wise": True,  # Use row-wise data loading for better memory efficiency with large datasets
+    "max_bin": 511,  # Увеличили max_bin для лучшего квантования
+    "force_row_wise": True,
+    "extra_trees": True,  # Добавили extra trees для разнообразия
+}
+
+# Новые параметры для работы с временными данными
+TEMPORAL_FEATURE_CONFIG = {
+    'use_time_decay': True,
+    'decay_rate': 0.95,
+    'recent_days': 30
 }
 
 # LightGBM's fit method allows for a list of callbacks, including early stopping.
